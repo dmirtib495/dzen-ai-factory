@@ -1,0 +1,24 @@
+name: Clean up network project using existing Vercel token
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "DRY_RUN previews the candidates; DELETE removes surplus deployments"
+        required: true
+        type: choice
+        options:
+          - DRY_RUN
+          - DELETE
+        default: DRY_RUN
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup-network:
+    uses: dmirtib495/fedor-agent-network/.github/workflows/cleanup-network-vercel-deployments.yml@main
+    with:
+      action: ${{ inputs.action }}
+    secrets:
+      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
