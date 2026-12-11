@@ -1,0 +1,150 @@
+name: Keep two Vercel deployments (network)
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: "DRY_RUN previews cleanup; DELETE removes surplus deployments"
+        required: false
+        type: string
+        default: DRY_RUN
+    secrets:
+      VERCEL_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "DRY_RUN previews cleanup; DELETE removes surplus deployments"
+        required: true
+        type: choice
+        options:
+          - DRY_RUN
+          - DELETE
+        default: DRY_RUN
+
+permissions:
+  contents: read
+
+concurrency:
+  group: network-vercel-deployment-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Keep newest READY production and newest READY backup
+        shell: bash
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_TEAM_ID: team_cRJWY4r8wus0qZRREgNZGL63
+          VERCEL_PROJECT_ID: prj_Cg5wbdqv1VrEiqnsWeFeGCCR9Em9
+          ACTION_MODE: ${{ inputs.action }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VERCEL_TOKEN:-}" ]]; then
+            echo "ERROR: VERCEL_TOKEN is not available to this repository."
+            exit 1
+          fi
+          command -v jq >/dev/null
+          api="https://api.vercel.com"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          : > "$tmp/all.ndjson"
+          cursor=""
+          page=0
+
+          while :; do
+            page=$((page + 1))
+            url="$api/v6/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_TEAM_ID&limit=100"
+            [[ -z "$cursor" ]] || url="$url&until=$cursor"
+            code=$(curl -sS -o "$tmp/page.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $VERCEL_TOKEN" \
+              -H "Accept: application/json" "$url")
+            if [[ "$code" != "200" ]]; then
+              echo "ERROR: Vercel list API returned HTTP $code."
+              jq -r '.error.message // .message // .' "$tmp/page.json" 2>/dev/null || cat "$tmp/page.json"
+              exit 1
+            fi
+            jq -c '.deployments[]?' "$tmp/page.json" >> "$tmp/all.ndjson"
+            count=$(jq '[.deployments[]?] | length' "$tmp/page.json")
+            next=$(jq -r '.pagination.next // empty' "$tmp/page.json")
+            if [[ -z "$next" && "$count" -gt 0 ]]; then
+              oldest=$(jq '[.deployments[]?.createdAt // empty] | min // empty' "$tmp/page.json")
+              [[ -z "$oldest" ]] || next=$((oldest - 1))
+            fi
+            echo "Page $page: $count deployments"
+            [[ "$count" -eq 0 || -z "$next" ]] && break
+            [[ "$next" != "$cursor" ]] || { echo "ERROR: pagination cursor stalled; refusing cleanup."; exit 1; }
+            cursor="$next"
+            [[ "$page" -lt 500 ]] || { echo "ERROR: pagination safety stop."; exit 1; }
+          done
+
+          total=$(wc -l < "$tmp/all.ndjson" | tr -d ' ')
+          echo "Deployments retrieved: $total"
+          [[ "$total" -gt 0 ]] || { echo "No deployments returned; refusing cleanup."; exit 1; }
+
+          jq -sr '
+            ([.[] | select(.target == "production" and ((.state // .readyState) == "READY"))]
+              | sort_by(.createdAt) | if length > 0 then [last | (.uid // .id)] else [] end) as $prod
+            | ([.[] | select((.state // .readyState) == "READY")]
+              | sort_by(.createdAt) | reverse
+              | map(.uid // .id)
+              | map(select(. as $id | ($prod | index($id)) == null))
+              | .[:1]) as $backup
+            | ($prod + $backup) | unique
+          ' "$tmp/all.ndjson" > "$tmp/keep.json"
+
+          if [[ "$(jq 'length' "$tmp/keep.json")" -ne 2 ]]; then
+            echo "ERROR: Could not identify two distinct READY deployments (production + backup)."
+            echo "Nothing will be deleted."
+            jq -r '.[]' "$tmp/keep.json"
+            exit 1
+          fi
+
+          echo "Protected deployment IDs (newest READY production + newest other READY deployment):"
+          jq -r '.[]' "$tmp/keep.json"
+
+          jq -sr --slurpfile keep "$tmp/keep.json" '
+            [.[] 
+              | select((.state // .readyState) != "BUILDING"
+                  and (.state // .readyState) != "QUEUED"
+                  and (.state // .readyState) != "INITIALIZING"
+                  and (.state // .readyState) != "UPLOADING")
+              | (.uid // .id) as $id
+              | select(($keep[0] | index($id)) == null)
+              | {id: $id, state: (.state // .readyState), target, url, createdAt}]
+            | unique_by(.id) | sort_by(.createdAt) | reverse
+          ' "$tmp/all.ndjson" > "$tmp/candidates.json"
+
+          echo "Surplus eligible deployments:"
+          jq -r '.[] | "\(.state) | \(.target // "preview") | \(.id) | \(.url // "no-url")"' "$tmp/candidates.json"
+          candidates=$(jq 'length' "$tmp/candidates.json")
+          echo "Candidates: $candidates"
+
+          if [[ "$ACTION_MODE" != "DELETE" ]]; then
+            echo "DRY RUN: no deployments were deleted."
+            exit 0
+          fi
+
+          deleted=0
+          failed=0
+          while IFS= read -r id; do
+            [[ -n "$id" ]] || continue
+            code=$(curl -sS -o "$tmp/delete.json" -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer $VERCEL_TOKEN" \
+              -H "Accept: application/json" \
+              "$api/v13/deployments/$id?teamId=$VERCEL_TEAM_ID")
+            if [[ "$code" =~ ^2 ]]; then
+              echo "DELETED $id (HTTP $code)"
+              deleted=$((deleted + 1))
+            else
+              echo "FAILED $id (HTTP $code): $(jq -r '.error.message // .message // .' "$tmp/delete.json" 2>/dev/null | head -c 400)" >&2
+              failed=$((failed + 1))
+            fi
+            sleep 0.15
+          done < <(jq -r '.[].id' "$tmp/candidates.json")
+
+          echo "Finished. Deleted=$deleted Failed=$failed"
+          [[ "$failed" -eq 0 ]]
