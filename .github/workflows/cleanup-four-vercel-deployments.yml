@@ -1,4 +1,4 @@
-name: Keep exactly four working Vercel deployments
+name: Keep exactly two working deployments per Vercel project
 
 on:
   push:
@@ -40,13 +40,23 @@ jobs:
             page=0
             while :; do
               page=$((page+1))
-              url="$api/v6/deployments?projectId=$project&teamId=$VERCEL_TEAM_ID&limit=100"
+              if [[ "$project" == "$NETWORK_PROJECT_ID" ]]; then
+                # Use app filtering for the network project; projectId filter returned 403.
+                url="$api/v6/deployments?app=fedor-agent-network-lab&teamId=$VERCEL_TEAM_ID&limit=100"
+              else
+                url="$api/v6/deployments?projectId=$project&teamId=$VERCEL_TEAM_ID&limit=100"
+              fi
               [[ -z "$cursor" ]] || url="$url&until=$cursor"
               code=$(curl -sS -o "$tmp/page.json" -w '%{http_code}' \
                 -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" "$url")
               [[ "$code" == "200" ]] || { echo "List failed: HTTP $code for $project"; cat "$tmp/page.json"; exit 1; }
-              jq -c '.deployments[]?' "$tmp/page.json" >> "$file"
-              count=$(jq '[.deployments[]?] | length' "$tmp/page.json")
+              if [[ "$project" == "$NETWORK_PROJECT_ID" ]]; then
+                jq -c '.deployments[]? | select(.name == "fedor-agent-network-lab")' "$tmp/page.json" >> "$file"
+                count=$(jq '[.deployments[]? | select(.name == "fedor-agent-network-lab")] | length' "$tmp/page.json")
+              else
+                jq -c '.deployments[]?' "$tmp/page.json" >> "$file"
+                count=$(jq '[.deployments[]?] | length' "$tmp/page.json")
+              fi
               next=$(jq -r '.pagination.next // empty' "$tmp/page.json")
               if [[ -z "$next" && "$count" -gt 0 ]]; then
                 oldest=$(jq '[.deployments[]? | (.createdAt // .created) // empty] | min // empty' "$tmp/page.json")
