@@ -24,98 +24,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  cleanup-network:
+  diagnose-and-clean:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Keep newest two READY production deployments
+      - name: Verify token identity and exact Vercel resource scope
         shell: bash
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_TEAM_ID: team_cRJWY4r8wus0qZRREgNZGL63
           VERCEL_PROJECT_ID: prj_Cg5wbdqv1VrEiqnsWeFeGCCR9Em9
-          ACTION_MODE: ${{ inputs.action || 'DRY_RUN' }}
         run: |
           set -euo pipefail
-          [[ -n "${VERCEL_TOKEN:-}" ]] || { echo "VERCEL_TOKEN missing; refusing cleanup."; exit 1; }
-          command -v jq >/dev/null
+          [[ -n "${VERCEL_TOKEN:-}" ]] || { echo "VERCEL_TOKEN was not injected into this run."; exit 1; }
           api="https://api.vercel.com"
+          probe() {
+            local label="$1" url="$2" out="$3"
+            local code
+            code=$(curl -sS -o "$out" -w '%{http_code}' -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" "$url")
+            echo "$label HTTP $code"
+            if [[ "$code" =~ ^2 ]]; then
+              jq -c 'if has("user") then {user: {id: .user.id, username: .user.username, email: .user.email}} elif has("teams") then {teams: [.teams[]? | {id, slug, name}]} elif has("id") then {id, name, accountId} else {keys: keys} end' "$out" 2>/dev/null || true
+            else
+              jq -c '.error // .message // .' "$out" 2>/dev/null || true
+            fi
+            printf '%s\n' "$code" > "$out.code"
+          }
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          : > "$tmp/all.ndjson"
-          cursor=""
-          page=0
-
-          while :; do
-            page=$((page + 1))
-            url="$api/v6/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_TEAM_ID&limit=100"
-            [[ -z "$cursor" ]] || url="$url&until=$cursor"
-            code=$(curl -sS -o "$tmp/page.json" -w '%{http_code}' \
-              -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" "$url")
-            [[ "$code" == "200" ]] || { echo "Vercel list API failed: HTTP $code"; cat "$tmp/page.json"; exit 1; }
-            jq -c '.deployments[]?' "$tmp/page.json" >> "$tmp/all.ndjson"
-            count=$(jq '[.deployments[]?] | length' "$tmp/page.json")
-            next=$(jq -r '.pagination.next // empty' "$tmp/page.json")
-            if [[ -z "$next" && "$count" -gt 0 ]]; then
-              oldest=$(jq '[.deployments[]? | (.createdAt // .created) // empty] | min // empty' "$tmp/page.json")
-              [[ -z "$oldest" ]] || next=$((oldest - 1))
-            fi
-            [[ "$count" -eq 0 || -z "$next" ]] && break
-            [[ "$next" != "$cursor" ]] || { echo "Pagination stalled; refusing cleanup."; exit 1; }
-            cursor="$next"
-            [[ "$page" -lt 100 ]] || { echo "Pagination safety stop; refusing cleanup."; exit 1; }
-          done
-
-          total=$(wc -l < "$tmp/all.ndjson" | tr -d ' ')
-          [[ "$total" -gt 0 ]] || { echo "No deployments returned; refusing cleanup."; exit 1; }
-
-          # This project currently uses production deployments for release history.
-          # Keep exactly the two newest READY production deployments.
-          jq -sr '
-            [.[] | select((.state // .readyState) == "READY" and .target == "production")]
-            | sort_by(.createdAt // .created) | reverse
-            | .[:2] | map(.uid // .id)
-          ' "$tmp/all.ndjson" > "$tmp/keep.json"
-
-          kept=$(jq 'length' "$tmp/keep.json")
-          [[ "$kept" -eq 2 ]] || { echo "Expected two READY production deployments; found $kept. Nothing deleted."; exit 1; }
-
-          echo "Project deployment records: $total"
-          echo "Protected deployment IDs:"
-          jq -r '.[]' "$tmp/keep.json"
-
-          jq -sr --slurpfile keep "$tmp/keep.json" '
-            [.[] | (.uid // .id) as $id
-              | select(($keep[0] | index($id)) == null)
-              | select((.state // .readyState) != "BUILDING"
-                and (.state // .readyState) != "QUEUED"
-                and (.state // .readyState) != "INITIALIZING"
-                and (.state // .readyState) != "UPLOADING")
-              | {id: $id, state: (.state // .readyState), target, url, createdAt}]
-            | unique_by(.id) | sort_by(.createdAt) | reverse
-          ' "$tmp/all.ndjson" > "$tmp/candidates.json"
-
-          echo "Candidates:"
-          jq -r '.[] | "\(.state) | \(.target // "preview") | \(.id) | \(.url // "no-url")"' "$tmp/candidates.json"
-          echo "Candidate count: $(jq 'length' "$tmp/candidates.json")"
-
-          if [[ "$ACTION_MODE" != "DELETE" ]]; then
-            echo "DRY RUN: no deployments were deleted."
-            exit 0
+          probe "Token identity (/v2/user)" "$api/v2/user" "$tmp/user.json"
+          probe "Visible teams (/v2/teams)" "$api/v2/teams?limit=100" "$tmp/teams.json"
+          probe "Target project (/v9/projects/$VERCEL_PROJECT_ID)" "$api/v9/projects/$VERCEL_PROJECT_ID?teamId=$VERCEL_TEAM_ID" "$tmp/project.json"
+          probe "Deployment list with teamId" "$api/v6/deployments?projectId=$VERCEL_PROJECT_ID&teamId=$VERCEL_TEAM_ID&limit=1" "$tmp/list-id.json"
+          probe "Deployment list with team slug" "$api/v6/deployments?projectId=$VERCEL_PROJECT_ID&slug=telegram-ai-bot&limit=1" "$tmp/list-slug.json"
+          if [[ "$(cat "$tmp/list-id.json.code")" == "200" || "$(cat "$tmp/list-slug.json.code")" == "200" ]]; then
+            echo "A supported Vercel scope returned deployment data; proceed with cleanup only after confirming the full list."
+          else
+            echo "No deployment-list scope succeeded. No deployment was changed."
+            exit 1
           fi
-
-          while IFS= read -r id; do
-            [[ -n "$id" ]] || continue
-            code=$(curl -sS -o "$tmp/delete.json" -w '%{http_code}' -X DELETE \
-              -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" \
-              "$api/v13/deployments/$id?teamId=$VERCEL_TEAM_ID")
-            if [[ "$code" =~ ^2 ]]; then
-              echo "DELETED $id (HTTP $code)"
-            else
-              echo "FAILED $id (HTTP $code): $(jq -r '.error.message // .message // .' "$tmp/delete.json" 2>/dev/null | head -c 300)" >&2
-              exit 1
-            fi
-            sleep 0.2
-          done < <(jq -r '.[].id' "$tmp/candidates.json")
-
-          echo "Cleanup completed. Two newest READY production deployments remain."
