@@ -1,4 +1,4 @@
-name: Keep exactly two deployments in Fedor Agent Network
+name: Safe cleanup for Fedor Agent Network (DRY_RUN by default)
 
 on:
   push:
@@ -14,7 +14,7 @@ on:
         options:
           - DRY_RUN
           - DELETE
-        default: DELETE
+        default: DRY_RUN
 
 permissions:
   contents: read
@@ -34,7 +34,7 @@ jobs:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_TEAM_ID: team_cRJWY4r8wus0qZRREgNZGL63
           VERCEL_PROJECT_ID: prj_Cg5wbdqv1VrEiqnsWeFeGCCR9Em9
-          ACTION_MODE: ${{ inputs.action || 'DELETE' }}
+          ACTION_MODE: ${{ inputs.action || 'DRY_RUN' }}
         run: |
           set -euo pipefail
           [[ -n "${VERCEL_TOKEN:-}" ]] || { echo "VERCEL_TOKEN missing; refusing cleanup."; exit 1; }
