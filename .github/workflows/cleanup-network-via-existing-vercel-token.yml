@@ -1,4 +1,4 @@
-name: Safe cleanup for Fedor Agent Network deployments
+name: Keep exactly two deployments in Fedor Agent Network
 
 on:
   push:
@@ -8,13 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "DRY_RUN previews changes; DELETE removes only deployments created after the baseline"
+        description: "DRY_RUN previews; DELETE keeps newest two READY production deployments"
         required: true
         type: choice
         options:
           - DRY_RUN
           - DELETE
-        default: DRY_RUN
+        default: DELETE
 
 permissions:
   contents: read
@@ -26,24 +26,23 @@ concurrency:
 jobs:
   cleanup-network:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Protect two working deployments and leave historical deployments untouched
+      - name: Keep newest two READY production deployments
         shell: bash
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_TEAM_ID: team_cRJWY4r8wus0qZRREgNZGL63
           VERCEL_PROJECT_ID: prj_Cg5wbdqv1VrEiqnsWeFeGCCR9Em9
-          BASELINE_DEPLOYMENT_ID: dpl_471dahwMuM1cHEWgS9w7YSLUDLvE
-          ACTION_MODE: ${{ inputs.action }}
+          ACTION_MODE: ${{ inputs.action || 'DELETE' }}
         run: |
           set -euo pipefail
-          [[ -n "${VERCEL_TOKEN:-}" ]] || { echo "VERCEL_TOKEN missing; refusing to continue."; exit 1; }
+          [[ -n "${VERCEL_TOKEN:-}" ]] || { echo "VERCEL_TOKEN missing; refusing cleanup."; exit 1; }
           command -v jq >/dev/null
           api="https://api.vercel.com"
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          : > "$tmp/deployments.ndjson"
+          : > "$tmp/all.ndjson"
           cursor=""
           page=0
 
@@ -54,7 +53,7 @@ jobs:
             code=$(curl -sS -o "$tmp/page.json" -w '%{http_code}' \
               -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" "$url")
             [[ "$code" == "200" ]] || { echo "Vercel list API failed: HTTP $code"; cat "$tmp/page.json"; exit 1; }
-            jq -c '.deployments[]?' "$tmp/page.json" >> "$tmp/deployments.ndjson"
+            jq -c '.deployments[]?' "$tmp/page.json" >> "$tmp/all.ndjson"
             count=$(jq '[.deployments[]?] | length' "$tmp/page.json")
             next=$(jq -r '.pagination.next // empty' "$tmp/page.json")
             if [[ -z "$next" && "$count" -gt 0 ]]; then
@@ -67,51 +66,25 @@ jobs:
             [[ "$page" -lt 100 ]] || { echo "Pagination safety stop; refusing cleanup."; exit 1; }
           done
 
-          total=$(wc -l < "$tmp/deployments.ndjson" | tr -d ' ')
+          total=$(wc -l < "$tmp/all.ndjson" | tr -d ' ')
           [[ "$total" -gt 0 ]] || { echo "No deployments returned; refusing cleanup."; exit 1; }
-          baseline=$(jq -sr --arg id "$BASELINE_DEPLOYMENT_ID" '[.[] | select((.uid // .id) == $id)] | length' "$tmp/deployments.ndjson")
-          [[ "$baseline" -eq 1 ]] || { echo "Baseline deployment not found exactly once; refusing cleanup."; exit 1; }
 
-          # Only the named baseline and deployments created after it are in scope.
-          jq -sr --arg id "$BASELINE_DEPLOYMENT_ID" '
-            ([.[] | select((.uid // .id) == $id)][0].createdAt // 0) as $baseline_time
-            | [.[] | select((.uid // .id) == $id or ((.createdAt // .created // 0) > $baseline_time))]
-          ' "$tmp/deployments.ndjson" > "$tmp/scope.json"
-
-          ready_after=$(jq --arg id "$BASELINE_DEPLOYMENT_ID"             '[.[] | select((.uid // .id) != $id and (.state // .readyState) == "READY")] | length' "$tmp/scope.json")
-          echo "All project deployments: $total"
-          echo "Baseline deployment: $BASELINE_DEPLOYMENT_ID"
-          echo "New READY deployments since baseline: $ready_after"
-          echo "Historical deployments before baseline are explicitly out of scope."
-
-          if [[ "$ready_after" -ge 2 ]]; then
-            # Two newer verified READY deployments exist: keep the newest production
-            # and newest other READY deployment. Baseline may now be retired.
-            jq '
-              ([.[] | select((.state // .readyState) == "READY" and .target == "production")]
-                | sort_by(.createdAt // .created) | reverse | .[:1] | map(.uid // .id)) as $prod
-              | ([.[] | select((.state // .readyState) == "READY")
-                  | select((.uid // .id) as $id | ($prod | index($id)) == null)]
-                | sort_by(.createdAt // .created) | reverse | .[:1] | map(.uid // .id)) as $backup
-              | ($prod + $backup) | unique
-            ' "$tmp/scope.json" > "$tmp/keep.json"
-          else
-            # Until two new READY deployments exist, retain the baseline and the
-            # newest new READY deployment. Do not remove the last known-good version.
-            jq --arg id "$BASELINE_DEPLOYMENT_ID" '
-              ([.[] | select((.uid // .id) == $id)] | map(.uid // .id))
-              + ([.[] | select((.uid // .id) != $id and (.state // .readyState) == "READY")]
-                  | sort_by(.createdAt // .created) | reverse | .[:1] | map(.uid // .id))
-              | unique
-            ' "$tmp/scope.json" > "$tmp/keep.json"
-          fi
+          # This project currently uses production deployments for release history.
+          # Keep exactly the two newest READY production deployments.
+          jq -sr '
+            [.[] | select((.state // .readyState) == "READY" and .target == "production")]
+            | sort_by(.createdAt // .created) | reverse
+            | .[:2] | map(.uid // .id)
+          ' "$tmp/all.ndjson" > "$tmp/keep.json"
 
           kept=$(jq 'length' "$tmp/keep.json")
-          [[ "$kept" -ge 1 ]] || { echo "No protected deployments identified; refusing cleanup."; exit 1; }
+          [[ "$kept" -eq 2 ]] || { echo "Expected two READY production deployments; found $kept. Nothing deleted."; exit 1; }
+
+          echo "Project deployment records: $total"
           echo "Protected deployment IDs:"
           jq -r '.[]' "$tmp/keep.json"
 
-          jq --slurpfile keep "$tmp/keep.json" '
+          jq -sr --slurpfile keep "$tmp/keep.json" '
             [.[] | (.uid // .id) as $id
               | select(($keep[0] | index($id)) == null)
               | select((.state // .readyState) != "BUILDING"
@@ -120,21 +93,19 @@ jobs:
                 and (.state // .readyState) != "UPLOADING")
               | {id: $id, state: (.state // .readyState), target, url, createdAt}]
             | unique_by(.id) | sort_by(.createdAt) | reverse
-          ' "$tmp/scope.json" > "$tmp/candidates.json"
+          ' "$tmp/all.ndjson" > "$tmp/candidates.json"
 
-          echo "Eligible cleanup candidates (baseline-era only):"
+          echo "Candidates:"
           jq -r '.[] | "\(.state) | \(.target // "preview") | \(.id) | \(.url // "no-url")"' "$tmp/candidates.json"
           echo "Candidate count: $(jq 'length' "$tmp/candidates.json")"
 
           if [[ "$ACTION_MODE" != "DELETE" ]]; then
-            echo "DRY RUN complete. Nothing was deleted."
+            echo "DRY RUN: no deployments were deleted."
             exit 0
           fi
 
           while IFS= read -r id; do
             [[ -n "$id" ]] || continue
-            # Final guard: never delete any deployment except the baseline or a
-            # deployment created after the baseline timestamp.
             code=$(curl -sS -o "$tmp/delete.json" -w '%{http_code}' -X DELETE \
               -H "Authorization: Bearer $VERCEL_TOKEN" -H "Accept: application/json" \
               "$api/v13/deployments/$id?teamId=$VERCEL_TEAM_ID")
@@ -146,4 +117,5 @@ jobs:
             fi
             sleep 0.2
           done < <(jq -r '.[].id' "$tmp/candidates.json")
-          echo "Cleanup completed."
+
+          echo "Cleanup completed. Two newest READY production deployments remain."
