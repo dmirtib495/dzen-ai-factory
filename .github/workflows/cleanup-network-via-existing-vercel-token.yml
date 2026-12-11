@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   cleanup-network:
-    uses: dmirtib495/fedor-agent-network/.github/workflows/cleanup-network-vercel-deployments.yml@main
+    uses: ./.github/workflows/cleanup-network-vercel-deployments.yml
     with:
       action: ${{ inputs.action || 'DRY_RUN' }}
     secrets:
