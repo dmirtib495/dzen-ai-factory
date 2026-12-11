@@ -41,8 +41,8 @@ jobs:
             while :; do
               page=$((page+1))
               if [[ "$project" == "$NETWORK_PROJECT_ID" ]]; then
-                # Use app filtering for the network project; projectId filter returned 403.
-                url="$api/v6/deployments?app=fedor-agent-network-lab&teamId=$VERCEL_TEAM_ID&limit=100"
+                # List team deployments, then isolate this project by exact deployment name.
+                url="$api/v6/deployments?teamId=$VERCEL_TEAM_ID&limit=100"
               else
                 url="$api/v6/deployments?projectId=$project&teamId=$VERCEL_TEAM_ID&limit=100"
               fi
