@@ -1,6 +1,10 @@
 name: Safe cleanup for Fedor Agent Network deployments
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cleanup-network-via-existing-vercel-token.yml"
   workflow_dispatch:
     inputs:
       action:
