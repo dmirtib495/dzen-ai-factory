@@ -1,6 +1,10 @@
 name: Clean up network project using existing Vercel token
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/cleanup-network-via-existing-vercel-token.yml"
   workflow_dispatch:
     inputs:
       action:
@@ -19,6 +23,6 @@ jobs:
   cleanup-network:
     uses: dmirtib495/fedor-agent-network/.github/workflows/cleanup-network-vercel-deployments.yml@main
     with:
-      action: ${{ inputs.action }}
+      action: ${{ inputs.action || 'DRY_RUN' }}
     secrets:
       VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
